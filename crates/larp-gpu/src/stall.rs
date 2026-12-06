@@ -244,10 +244,27 @@ fn after_s() -> u64 {
     *S.get_or_init(|| std::env::var("LARP_STALL_S").ok().and_then(|v| v.parse().ok()).unwrap_or(20))
 }
 
+/// Opt-in (`LARP_STALL_MS=<ms>`, e.g. 100): a hitch, no frame begun for
+/// that many milliseconds, is said too ([`say`], into `stalls.log` and the
+/// log), once per hitch, with how long it lasted when frames came back.
+/// Unset or 0: only the stalls of `LARP_STALL_S`.
+fn hitch_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("LARP_STALL_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// With `LARP_STALL_MS`: how many hitches of at least 250 ms also print
+/// every thread's stack (`LARP_STALL_STACKS`, 0 by default). Printing them
+/// stops every thread for a moment, so the hitch it describes gets longer.
+fn hitch_stacks() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("LARP_STALL_STACKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if after_s() == 0 {
+    if after_s() == 0 && hitch_ms() == 0 {
         return;
     }
     ONCE.call_once(|| {
@@ -258,17 +275,49 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
+            // With `LARP_STALL_MS`: looked at every 10 ms (the tick below
+            // still every 100 ms); whether this hitch was said, and how many
+            // hitches printed the stacks.
+            let hitch = hitch_ms();
+            let step = if hitch > 0 { 10 } else { 100 };
+            let mut ticked = std::time::Instant::now();
+            let mut hitch_said = false;
+            let mut hitch_stack_this = false;
+            let mut hitch_stacked = 0u64;
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(step));
                 COARSE.store(now_ms(), Relaxed);
-                crate::host::tick();
+                if ticked.elapsed() >= std::time::Duration::from_millis(100) {
+                    ticked = std::time::Instant::now();
+                    crate::host::tick();
+                }
                 let now = crate::frame::current();
                 if now != frame {
-                    (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    if hitch_said {
+                        tracing::warn!(
+                            ms = since.elapsed().as_millis() as u64,
+                            frame,
+                            "stall: hitch ended, frames again (LARP_STALL_MS)"
+                        );
+                    }
+                    (frame, since, said, hitch_said, hitch_stack_this) = (now, std::time::Instant::now(), 0, false, false);
                     continue;
                 }
+                let ms = since.elapsed().as_millis() as u64;
+                if hitch > 0 && !hitch_said && ms >= hitch {
+                    hitch_said = true;
+                    say(&format!("hitch: no frame begun for {ms} ms (frame {frame})"));
+                }
+                if hitch > 0 && hitch_said && !hitch_stack_this && hitch_stacked < hitch_stacks() && ms >= hitch.max(250) {
+                    hitch_stack_this = true;
+                    hitch_stacked += 1;
+                    if let Some(dump) = STACKS.get() {
+                        tracing::warn!(ms, frame, n = hitch_stacked, "stall: hitch; every thread's stack follows (LARP_STALL_STACKS)");
+                        dump();
+                    }
+                }
                 let s = since.elapsed().as_secs();
-                if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
+                if after_s() > 0 && ((said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s())) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
                     if said == 2 {

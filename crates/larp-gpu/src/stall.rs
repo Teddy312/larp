@@ -283,6 +283,26 @@ fn hitch_stacks() -> u64 {
     *N.get_or_init(|| std::env::var("LARP_STALL_STACKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
+/// With `LARP_STALL_STACKS`: the least hitch, in ms, whose stacks are
+/// printed (`LARP_STALL_STACKS_MS`, 250 by default, never under
+/// `LARP_STALL_MS`).
+fn hitch_stacks_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("LARP_STALL_STACKS_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250).max(hitch_ms())
+    })
+}
+
+/// With `LARP_STALL_STACKS`: how many seconds after the watcher starts
+/// hitches may print stacks (`LARP_STALL_STACKS_AFTER_S`, 0 by default), so
+/// the ones while the world loads do not spend them.
+fn hitch_stacks_after() -> std::time::Duration {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_secs(
+        *S.get_or_init(|| std::env::var("LARP_STALL_STACKS_AFTER_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)),
+    )
+}
+
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -306,6 +326,7 @@ pub(crate) fn start() {
             let mut hitch_said = false;
             let mut hitch_stack_this = false;
             let mut hitch_stacked = 0u64;
+            let watching = std::time::Instant::now();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(step));
                 COARSE.store(now_ms(), Relaxed);
@@ -330,7 +351,10 @@ pub(crate) fn start() {
                     hitch_said = true;
                     say(&format!("hitch: no frame begun for {ms} ms (frame {frame})"));
                 }
-                if hitch > 0 && hitch_said && !hitch_stack_this && hitch_stacked < hitch_stacks() && ms >= hitch.max(250) {
+                if hitch > 0 && hitch_said && !hitch_stack_this && hitch_stacked < hitch_stacks()
+                    && ms >= hitch_stacks_ms()
+                    && watching.elapsed() >= hitch_stacks_after()
+                {
                     hitch_stack_this = true;
                     hitch_stacked += 1;
                     if let Some(dump) = STACKS.get() {

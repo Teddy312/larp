@@ -69,6 +69,10 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// When a budgeted wait first dropped a draw or dispatch with this
+    /// pipeline: with `LARP_PIPELINE_DROP_MS` set, its draws keep being
+    /// dropped (not waited for) until it is made or that long has passed.
+    first_drop: OnceLock<Instant>,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -105,6 +109,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            first_drop: OnceLock::new(),
             base: None,
         }
     }
@@ -126,6 +131,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            first_drop: OnceLock::new(),
             base: Some(base.clone()),
         }
     }
@@ -668,10 +674,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
                 if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
+                    // This pipeline has now lost a draw to the budget. Without
+                    // `LARP_PIPELINE_DROP_MS` the next ask waits in full (below),
+                    // so an unknown one-time draw can only be lost once, never
+                    // forever. With it, its draws keep being dropped while a
+                    // worker makes it, for at most that long after the first
+                    // drop: the frame goes on without the object instead of
+                    // stopping for the driver's compile; past it, it waits in full.
+                    let first = *p.first_drop.get_or_init(Instant::now);
+                    if pipeline_drop_window().is_none_or(|window| first.elapsed() >= window) {
+                        p.dropped_once.store(true, Ordering::Relaxed);
+                    }
                 }
             }
             BudgetedWait::DefaultPath => {
@@ -743,6 +756,24 @@ fn quad_variant_waits() -> bool {
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     let ms = raw?.trim().parse::<u64>().ok()?;
     (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+/// Opt-in (`LARP_PIPELINE_DROP_MS=<ms>`, with `LARP_PIPELINE_WAIT_MS`): how
+/// long after its first budgeted drop a non-lasting graphics pipeline's
+/// draws may keep being dropped while it is made, before a draw waits for
+/// it in full. Unset or 0: one drop, then waits in full.
+fn pipeline_drop_window() -> Option<Duration> {
+    static WINDOW: OnceLock<Option<Duration>> = OnceLock::new();
+    *WINDOW.get_or_init(|| {
+        let window = parse_wait_budget(std::env::var("LARP_PIPELINE_DROP_MS").ok().as_deref());
+        if let Some(w) = window {
+            tracing::info!(
+                window_ms = w.as_millis() as u64,
+                "pipelines: draws keep being dropped while their graphics pipeline is made (LARP_PIPELINE_DROP_MS)"
+            );
+        }
+        window
+    })
 }
 
 /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for

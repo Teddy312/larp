@@ -552,13 +552,39 @@ fn depth_now() -> (usize, usize) {
 }
 
 /// A worker: runs the next read of the most deserving queue.
+/// The workers' thread priority: below normal by default, so decompression
+/// stays below the title's threads. `LARP_DSTORAGE_PRIORITY=normal` (or
+/// `above`) runs them at normal (above normal) priority instead, for when the
+/// title waits on its reads while its own and the recording threads keep
+/// every processor busy, and below-normal workers lose the processor to them.
+#[cfg(windows)]
+fn worker_priority() -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    static PRIORITY: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        let asked = std::env::var("LARP_DSTORAGE_PRIORITY").unwrap_or_default().trim().to_ascii_lowercase();
+        let priority = match asked.as_str() {
+            "normal" => THREAD_PRIORITY_NORMAL,
+            "above" | "above_normal" | "high" => THREAD_PRIORITY_ABOVE_NORMAL,
+            _ => THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        if priority != THREAD_PRIORITY_BELOW_NORMAL {
+            tracing::info!(asked = asked.as_str(), "dstorage: workers run at the asked priority (LARP_DSTORAGE_PRIORITY)");
+        }
+        priority
+    })
+}
+
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
+    // SAFETY: pseudo-handle is valid for the current thread; decompression stays below
+    // title threads unless `LARP_DSTORAGE_PRIORITY` asks otherwise ([`worker_priority`]).
     unsafe {
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            worker_priority(),
         );
     }
     let mut lanes = scheduler.lock();

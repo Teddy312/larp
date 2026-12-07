@@ -6,7 +6,7 @@ name: Build larp.exe
 on:
   workflow_dispatch:
   push:
-    branches: [v1.2.3-tuned]
+    branches: [main-tuned]
 
 permissions:
   contents: read
